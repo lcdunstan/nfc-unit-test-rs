@@ -20,6 +20,7 @@ mod lcd_ui;
 mod nfca;
 mod st25r3916;
 mod st7789;
+mod tag_emu;
 mod ws1850s;
 
 use core::fmt::Write as _;
@@ -49,6 +50,7 @@ use crate::{
     nfca::{NfcaTagInfo, print_tag_info},
     st25r3916::St25r3916,
     st7789::{Rotation, St7789},
+    tag_emu::EmulatedTag,
     ws1850s::Rfid2Ws1850s,
 };
 
@@ -391,7 +393,7 @@ fn i2c_scan_bus(serial: &mut Console<'_>, i2c: &mut I2c<'_, Blocking>, delay: &D
     let mut found_count = 0usize;
     let _ = writeln!(
         serial,
-        "\r\n=== [Rust esp-hal] I2C Bus Scan (SDA=GPIO2, SCL=GPIO1 @ 100000 Hz) ==="
+        "\r\n=== [Rust esp-hal] I2C Bus Scan (SDA=GPIO2, SCL=GPIO1 @ 400000 Hz) ==="
     );
     let _ = writeln!(serial, "     0  1  2  3  4  5  6  7  8  9  a  b  c  d  e  f");
 
@@ -542,6 +544,22 @@ fn print_help(
         serial,
         "  vdd                    : Measure ST25R3916 supply voltage (0x50 unit only)\r"
     );
+    let _ = writeln!(
+        serial,
+        "  emu [on|off|status]    : Card emulation mode — NTAG213 Type 2 Tag (ST25R3916 0x50 only)\r"
+    );
+    let _ = writeln!(
+        serial,
+        "  emu uid <8|14_hex>     : Set emulated 4-byte or 7-byte UID (e.g. 'emu uid 04E532C6010203')\r"
+    );
+    let _ = writeln!(
+        serial,
+        "  emu text <message>     : Set emulated NDEF Text payload\r"
+    );
+    let _ = writeln!(
+        serial,
+        "  emu url <url>          : Set emulated NDEF URL payload (e.g. 'emu url https://example.com')\r"
+    );
     if has_lcd {
         let _ = writeln!(
             serial,
@@ -559,8 +577,24 @@ fn print_help(
  * Application Runtime State (CLI, Button, Background Polling, LED, LCD)
  * -------------------------------------------------------------------------- */
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpMode {
+    Reader,  // Default mode: active NFC/RFID tag reader
+    Emulate, // Passive ISO14443A Type 2 Tag emulation (ST25R3916 only)
+}
+
+impl OpMode {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Reader => "reader",
+            Self::Emulate => "emulate",
+        }
+    }
+}
+
 struct AppState {
     board: BoardKind,
+    op_mode: OpMode,
     status: TestStatus,
     active_unit: ActiveUnit,
     auto_poll: bool,
@@ -571,6 +605,15 @@ struct AppState {
     last_tag: Option<NfcaTagInfo>,
     tag_in_field: bool,
     tap_count: u32,
+    emu_tag: EmulatedTag,
+    emu_in_active: bool,
+    emu_selects: u32,
+    emu_field_on: bool,
+    // Compact RX trace: (handled, irq_err, fifo_len, rx0, rx1)
+    emu_cmd_log: [(bool, u8, u8, u8, u8); 12],
+    emu_cmd_log_len: usize,
+    emu_session_dirty: bool,
+    emu_lcd_defer_until: Instant,
     bl_pct: u8,
     lcd_dirty: bool,
     last_poll_time: Instant,
@@ -586,6 +629,7 @@ impl AppState {
         let now = Instant::now();
         Self {
             board,
+            op_mode: OpMode::Reader,
             status,
             active_unit,
             auto_poll: true,
@@ -596,6 +640,14 @@ impl AppState {
             last_tag: None,
             tag_in_field: false,
             tap_count: 0,
+            emu_tag: EmulatedTag::new(),
+            emu_in_active: false,
+            emu_selects: 0,
+            emu_field_on: false,
+            emu_cmd_log: [(false, 0, 0, 0, 0); 12],
+            emu_cmd_log_len: 0,
+            emu_session_dirty: false,
+            emu_lcd_defer_until: now,
             bl_pct: 80,
             lcd_dirty: true,
             last_poll_time: now,
@@ -604,6 +656,92 @@ impl AppState {
             tag_flash_until: now,
             led_tick: 0,
             button_was_low: false,
+        }
+    }
+
+    fn print_emu_status(&self, serial: &mut Console<'_>) {
+        let _ = write!(
+            serial,
+            "[EMU] active={} | type=NTAG213 (T2T) | UID({}B)=",
+            if self.op_mode == OpMode::Emulate { "YES" } else { "NO" },
+            self.emu_tag.uid_len,
+        );
+        for (i, &b) in self.emu_tag.uid_slice().iter().enumerate() {
+            if i > 0 {
+                let _ = write!(serial, ":");
+            }
+            let _ = write!(serial, "{:02X}", b);
+        }
+        let _ = writeln!(
+            serial,
+            " | sel={} rd={} wr={} | {}\r",
+            self.emu_selects,
+            self.emu_tag.read_count,
+            self.emu_tag.write_count,
+            self.emu_tag.preview_str(),
+        );
+    }
+
+    fn enter_emulation(
+        &mut self,
+        serial: &mut Console<'_>,
+        i2c: &mut I2c<'_, Blocking>,
+        delay: &Delay,
+    ) {
+        if self.active_unit != ActiveUnit::St25r3916 {
+            let _ = writeln!(
+                serial,
+                "[EMU] Card emulation requires the ST25R3916 NFC Unit (0x50). Active unit: {}.\r",
+                self.active_unit.label()
+            );
+            if self.active_unit == ActiveUnit::Rfid2Ws1850s {
+                let _ = writeln!(
+                    serial,
+                    "[EMU] Note: WS1850S (RFID 2 Unit) is reader-only hardware and cannot emulate cards.\r"
+                );
+            }
+            return;
+        }
+        let mut nfc = St25r3916::new(i2c, delay);
+        if nfc.start_card_emulation(&self.emu_tag).is_ok() {
+            let mut ptm_rb = [0u8; 15];
+            let ptm_ok = nfc.read_pt_mem_a(&mut ptm_rb).is_ok();
+            self.op_mode = OpMode::Emulate;
+            self.emu_in_active = false;
+            self.emu_field_on = false;
+            self.emu_cmd_log_len = 0;
+            self.emu_session_dirty = false;
+            self.lcd_dirty = true;
+            self.emu_lcd_defer_until = Instant::now();
+            let _ = writeln!(serial, "[EMU] Card Emulation STARTED (hold a phone or reader near antenna).\r");
+            if ptm_ok {
+                let _ = write!(serial, "[EMU] PTM_A readback:");
+                for b in ptm_rb {
+                    let _ = write!(serial, " {:02X}", b);
+                }
+                let _ = writeln!(serial, "\r");
+            }
+            self.print_emu_status(serial);
+        } else {
+            let _ = writeln!(serial, "[EMU] Failed to configure ST25R3916 for card emulation.\r");
+        }
+    }
+
+    fn exit_emulation(
+        &mut self,
+        serial: &mut Console<'_>,
+        i2c: &mut I2c<'_, Blocking>,
+        delay: &Delay,
+    ) {
+        if self.op_mode == OpMode::Emulate {
+            if self.active_unit == ActiveUnit::St25r3916 {
+                St25r3916::new(i2c, delay).stop_card_emulation();
+            }
+            self.op_mode = OpMode::Reader;
+            self.emu_in_active = false;
+            self.emu_field_on = false;
+            self.lcd_dirty = true;
+            let _ = writeln!(serial, "[EMU] Card Emulation STOPPED -> returned to Reader Mode.\r");
         }
     }
 
@@ -632,8 +770,9 @@ impl AppState {
         } else if line == "status" {
             let _ = writeln!(
                 serial,
-                "board=\"{}\" reader=\"{}\" poll={} taps={} in_field={} lcd={} bl={}%",
+                "board=\"{}\" mode={} reader=\"{}\" poll={} taps={} in_field={} lcd={} bl={}%",
                 self.board.name(),
+                self.op_mode.name(),
                 self.active_unit.label(),
                 if self.auto_poll { "on" } else { "off" },
                 self.tap_count,
@@ -641,9 +780,73 @@ impl AppState {
                 if lcd.is_some() { "yes" } else { "no" },
                 self.bl_pct,
             );
+            if self.op_mode == OpMode::Emulate {
+                self.print_emu_status(serial);
+            }
+        } else if line == "emu" || line == "emu status" {
+            self.print_emu_status(serial);
+        } else if line == "emu on" {
+            self.enter_emulation(serial, i2c, delay);
+        } else if line == "emu off" {
+            if self.op_mode == OpMode::Emulate {
+                self.exit_emulation(serial, i2c, delay);
+            } else {
+                let _ = writeln!(serial, "[EMU] Already in Reader Mode.\r");
+            }
+        } else if let Some(arg) = line.strip_prefix("emu uid ") {
+            let hex = arg.trim().as_bytes();
+            let mut uid_buf = [0u8; 7];
+            let mut ok = false;
+            if hex.len() == 8 || hex.len() == 14 {
+                let n = hex.len() / 2;
+                ok = true;
+                for i in 0..n {
+                    if let Some(b) = parse_hex_byte(&hex[i * 2..i * 2 + 2]) {
+                        uid_buf[i] = b;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    self.emu_tag.set_uid(&uid_buf[..n]);
+                }
+            }
+            if ok {
+                if self.op_mode == OpMode::Emulate && self.active_unit == ActiveUnit::St25r3916 {
+                    let _ = St25r3916::new(i2c, delay).start_card_emulation(&self.emu_tag);
+                }
+                self.lcd_dirty = true;
+                self.print_emu_status(serial);
+            } else {
+                let _ = writeln!(
+                    serial,
+                    "Usage: emu uid <8_or_14_hex_chars> (4B or 7B UID, e.g. 'emu uid 04E532C6010203')\r"
+                );
+            }
+        } else if let Some(arg) = line.strip_prefix("emu text ") {
+            let txt = arg.trim();
+            if txt.is_empty() {
+                let _ = writeln!(serial, "Usage: emu text <message>\r");
+            } else {
+                self.emu_tag.set_ndef_text(txt);
+                self.lcd_dirty = true;
+                self.print_emu_status(serial);
+            }
+        } else if let Some(arg) = line.strip_prefix("emu url ") {
+            let url = arg.trim();
+            if url.is_empty() {
+                let _ = writeln!(serial, "Usage: emu url <url> (e.g. 'emu url https://example.com')\r");
+            } else {
+                self.emu_tag.set_ndef_url(url);
+                self.lcd_dirty = true;
+                self.print_emu_status(serial);
+            }
         } else if line == "scan" {
+            self.exit_emulation(serial, i2c, delay);
             i2c_scan_bus(serial, i2c, delay);
         } else if line == "probe" {
+            self.exit_emulation(serial, i2c, delay);
             i2c_scan_bus(serial, i2c, delay);
             let (s, u) = detect_and_verify_units(serial, i2c, delay);
             self.status = s;
@@ -662,6 +865,7 @@ impl AppState {
                 );
             }
         } else if line == "tag" {
+            self.exit_emulation(serial, i2c, delay);
             if let Some(info) = self.active_unit.poll_tag(i2c, delay, false) {
                 self.tag_flash_until = Instant::now() + Duration::from_millis(400);
                 self.record_tag(info, true);
@@ -853,6 +1057,13 @@ impl AppState {
         delay: &Delay,
     ) {
         if is_low && !self.button_was_low {
+            if self.op_mode == OpMode::Emulate {
+                let _ = writeln!(serial, "\r\n[RUST_NFC] Button (GPIO9) pressed -> exiting Card Emulation...\r");
+                self.exit_emulation(serial, i2c, delay);
+                let _ = write!(serial, "nfc-rs> ");
+                self.button_was_low = is_low;
+                return;
+            }
             let _ = writeln!(
                 serial,
                 "\r\n[RUST_NFC] Button (GPIO9) pressed -> polling Reader & Tag...\r"
@@ -889,6 +1100,69 @@ impl AppState {
         i2c: &mut I2c<'_, Blocking>,
         delay: &Delay,
     ) {
+        // Card Emulation Mode (ST25R3916 passive target)
+        if self.op_mode == OpMode::Emulate {
+            let res = St25r3916::new(i2c, delay)
+                .poll_card_emulation(&mut self.emu_tag, &mut self.emu_in_active);
+
+            let prev_field = self.emu_field_on;
+            self.emu_field_on = res.ext_field_on;
+
+            if res.selected {
+                self.emu_selects = self.emu_selects.saturating_add(1);
+                self.tag_flash_until = now + Duration::from_millis(350);
+                self.emu_session_dirty = true;
+                self.lcd_dirty = true;
+            }
+            if res.rxe_event {
+                if self.emu_cmd_log_len < self.emu_cmd_log.len() {
+                    self.emu_cmd_log[self.emu_cmd_log_len] = (
+                        res.cmd_handled,
+                        res.irq_err,
+                        res.fifo_len,
+                        res.rx0,
+                        res.rx1,
+                    );
+                    self.emu_cmd_log_len += 1;
+                }
+                self.emu_session_dirty = true;
+            }
+            if res.cmd_handled {
+                self.tag_flash_until = now + Duration::from_millis(250);
+                self.lcd_dirty = true;
+            }
+
+            // Defer LCD redraws whenever an external RF field is active so a 25 ms SPI
+            // refresh never breaks an in-flight Type 2 tag transaction!
+            if self.emu_field_on {
+                self.emu_lcd_defer_until = now + Duration::from_millis(200);
+            } else if (prev_field || res.field_off_event) && self.emu_session_dirty {
+                // Phone lifted -> log a concise session summary now that RF is idle
+                self.emu_session_dirty = false;
+                self.lcd_dirty = true;
+                let _ = write!(
+                    serial,
+                    "\r\n[EMU] Tap complete: sel={} rd={} wr={} rx=[",
+                    self.emu_selects, self.emu_tag.read_count, self.emu_tag.write_count
+                );
+                for i in 0..self.emu_cmd_log_len {
+                    let (ok, err, flen, r0, r1) = self.emu_cmd_log[i];
+                    if i > 0 {
+                        let _ = write!(serial, ", ");
+                    }
+                    if ok {
+                        let _ = write!(serial, "{:02X}:{:02X}", r0, r1);
+                    } else {
+                        let _ = write!(serial, "!{:02X}:{:02X}(e={:02X},n={})", r0, r1, err, flen);
+                    }
+                }
+                let _ = writeln!(serial, "]\r");
+                let _ = write!(serial, "nfc-rs> ");
+                self.emu_cmd_log_len = 0;
+            }
+            return;
+        }
+
         if self.status == TestStatus::Fail
             && (now - self.last_retry_time) >= Duration::from_millis(3000)
         {
@@ -939,21 +1213,36 @@ impl AppState {
         }
     }
 
-    fn refresh_lcd_if_dirty(&mut self, lcd: &mut Option<St7789<'_>>) {
+    fn refresh_lcd_if_dirty(&mut self, now: Instant, lcd: &mut Option<St7789<'_>>) {
         if !self.lcd_dirty {
+            return;
+        }
+        // In card emulation mode, never run a blocking SPI redraw while an external
+        // reader's RF field is active (or within 200 ms after).
+        if self.op_mode == OpMode::Emulate
+            && (self.emu_field_on || now < self.emu_lcd_defer_until)
+        {
             return;
         }
         self.lcd_dirty = false;
         if let Some(panel) = lcd.as_mut() {
-            lcd_ui::render_screen(
-                panel,
-                self.active_unit.short_label(),
-                self.status == TestStatus::Ok,
-                self.auto_poll,
-                self.tap_count,
-                self.tag_in_field,
-                self.last_tag.as_ref(),
-            );
+            match self.op_mode {
+                OpMode::Reader => lcd_ui::render_screen(
+                    panel,
+                    self.active_unit.short_label(),
+                    self.status == TestStatus::Ok,
+                    self.auto_poll,
+                    self.tap_count,
+                    self.tag_in_field,
+                    self.last_tag.as_ref(),
+                ),
+                OpMode::Emulate => lcd_ui::render_emu_screen(
+                    panel,
+                    &self.emu_tag,
+                    self.emu_field_on,
+                    self.emu_selects,
+                ),
+            }
         }
     }
 
@@ -962,7 +1251,13 @@ impl AppState {
             return None;
         }
         self.last_led_time = now;
-        let rgb = if Instant::now() < self.tag_flash_until {
+        let rgb = if self.op_mode == OpMode::Emulate {
+            if Instant::now() < self.tag_flash_until {
+                (255, 200, 40) // Warm amber/white flash on reader activity
+            } else {
+                (48, 0, 64) // Steady purple idle in Card Emulation mode
+            }
+        } else if Instant::now() < self.tag_flash_until {
             (64, 220, 255) // Bright cyan/white on tag read
         } else {
             match self.status {
@@ -1083,10 +1378,10 @@ fn main() -> ! {
         (None, None, None)
     };
 
-    // 5. Grove I2C bus (strict NanoC6 pinout on both boards: SDA=GPIO2, SCL=GPIO1)
+    // 5. Grove I2C bus (strict NanoC6 pinout on both boards: SDA=GPIO2, SCL=GPIO1 @ 400 kHz)
     let mut i2c = I2c::new(
         peripherals.I2C0,
-        I2cConfig::default().with_frequency(Rate::from_khz(100)),
+        I2cConfig::default().with_frequency(Rate::from_khz(400)),
     )
     .unwrap()
     .with_sda(peripherals.GPIO2)
@@ -1098,7 +1393,7 @@ fn main() -> ! {
 
     // Bring up LCD immediately (before USB re-enumeration delay!) so standalone
     // power-bank boot shows the UI instantaneously.
-    app.refresh_lcd_if_dirty(&mut lcd);
+    app.refresh_lcd_if_dirty(Instant::now(), &mut lcd);
     if let Some(ch) = bl_ch.as_mut() {
         let _ = ch.set_duty(app.bl_pct);
     }
@@ -1113,7 +1408,7 @@ fn main() -> ! {
          \x20Board     : {} (pull-up probes: {}/4)\r\n\
          \x20Display   : {}\r\n\
          \x20Framework : esp-hal 1.0.0 (#![no_std], riscv32imac)\r\n\
-         \x20Grove I2C : SCL=GPIO1, SDA=GPIO2 @ 100 kHz\r\n\
+         \x20Grove I2C : SCL=GPIO1, SDA=GPIO2 @ 400 kHz\r\n\
          ================================================================\r",
         board.name(),
         pullup_hits,
@@ -1137,13 +1432,22 @@ fn main() -> ! {
     // 6. Main event loop
     loop {
         let now = Instant::now();
+        app.poll_background(now, &mut serial, &mut i2c, &delay);
+        // When an external reader's RF field is active during card emulation, spin
+        // tightly with zero delay / zero SPI / zero CLI overhead to meet FWT (< 5 ms).
+        if app.op_mode == OpMode::Emulate && app.emu_field_on {
+            continue;
+        }
         app.poll_cli(&mut serial, &mut i2c, &delay, &mut lcd, &mut bl_ch);
         app.poll_button(button.is_low(), &mut serial, &mut i2c, &delay);
-        app.poll_background(now, &mut serial, &mut i2c, &delay);
-        app.refresh_lcd_if_dirty(&mut lcd);
+        app.refresh_lcd_if_dirty(now, &mut lcd);
         if let Some((r, g, b)) = app.next_led_rgb(now) {
             rmt_ch = ws2812_set_rgb(rmt_ch, r, g, b);
         }
-        delay.delay_millis(10);
+        if app.op_mode == OpMode::Emulate {
+            delay.delay_micros(250);
+        } else {
+            delay.delay_millis(10);
+        }
     }
 }

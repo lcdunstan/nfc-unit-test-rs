@@ -3,7 +3,10 @@
 use core::fmt::Write;
 use esp_hal::{Blocking, delay::Delay, i2c::master::I2c};
 
-use crate::nfca::NfcaTagInfo;
+use crate::{
+    nfca::NfcaTagInfo,
+    tag_emu::{EmuReply, EmulatedTag},
+};
 
 pub const I2C_ADDR: u8 = 0x50;
 
@@ -11,7 +14,9 @@ const WRITE_MODE: u8 = 0 << 6; // 0x00: Write Space-A register
 const READ_MODE: u8 = 1 << 6;  // 0x40: Read Space-A register
 const FIFO_LOAD: u8 = 0x80;    // Load TX FIFO
 const FIFO_READ: u8 = 0x9F;    // Read RX FIFO
-const CMD_MODE: u8 = 3 << 6;   // 0xC0: Direct command
+const PT_A_CONFIG_LOAD: u8 = 0xA0; // Load 15-byte Passive Target Memory A
+const PT_MEM_READ: u8 = 0xBF;      // Read Passive Target Memory (1 dummy byte + data)
+const CMD_MODE: u8 = 3 << 6;       // 0xC0: Direct command
 
 pub const REG_IO_CONF1: u8 = 0x00;
 pub const REG_IO_CONF2: u8 = 0x01;
@@ -19,13 +24,18 @@ pub const REG_OP_CONTROL: u8 = 0x02;
 pub const REG_MODE: u8 = 0x03;
 pub const REG_BIT_RATE: u8 = 0x04;
 pub const REG_ISO14443A_NFC: u8 = 0x05;
+pub const REG_PASSIVE_TARGET: u8 = 0x08;
+pub const REG_AUX: u8 = 0x0A;
 pub const REG_IRQ_MAIN: u8 = 0x1A;
 pub const REG_IRQ_TIMER_NFC: u8 = 0x1B;
 pub const REG_IRQ_ERROR_WUP: u8 = 0x1C;
+pub const REG_IRQ_TARGET: u8 = 0x1D;
 pub const REG_FIFO_STATUS1: u8 = 0x1E;
+pub const REG_PASSIVE_TARGET_STATUS: u8 = 0x21;
 pub const REG_NUM_TX_BYTES1: u8 = 0x22;
 pub const REG_NUM_TX_BYTES2: u8 = 0x23;
 pub const REG_AD_RESULT: u8 = 0x25;
+pub const REG_AUX_DISPLAY: u8 = 0x31;
 pub const REG_REGULATOR_RESULT: u8 = 0x36;
 pub const REG_IC_IDENTITY: u8 = 0x3F;
 
@@ -34,8 +44,25 @@ pub const CMD_STOP: u8 = 0xC2;
 pub const CMD_TRANSMIT_WITH_CRC: u8 = 0xC4;
 pub const CMD_TRANSMIT_WITHOUT_CRC: u8 = 0xC5;
 pub const CMD_TRANSMIT_WUPA: u8 = 0xC7;
+pub const CMD_GOTO_SENSE: u8 = 0xCD;
+pub const CMD_GOTO_SLEEP: u8 = 0xCE;
+pub const CMD_UNMASK_RECEIVE_DATA: u8 = 0xD1;
 pub const CMD_CLEAR_FIFO: u8 = 0xDB;
 pub const CMD_MEASURE_VDD: u8 = 0xDF;
+
+/// Result of one non-blocking card-emulation poll tick.
+#[derive(Clone, Copy, Default)]
+pub struct EmuTickResult {
+    pub ext_field_on: bool,
+    pub field_off_event: bool,
+    pub selected: bool,
+    pub rxe_event: bool,
+    pub cmd_handled: bool,
+    pub irq_err: u8,
+    pub fifo_len: u8,
+    pub rx0: u8,
+    pub rx1: u8,
+}
 
 pub fn ic_type_name(ic_type: u8) -> &'static str {
     match ic_type {
@@ -70,6 +97,11 @@ impl<'a, 'd> St25r3916<'a, 'd> {
         Ok(out[0])
     }
 
+    pub fn read_regs(&mut self, start_reg: u8, out: &mut [u8]) -> Result<(), esp_hal::i2c::master::Error> {
+        let cmd = [((start_reg & 0x3F) | READ_MODE)];
+        self.i2c.write_read(I2C_ADDR, &cmd, out)
+    }
+
     pub fn write_reg(&mut self, reg: u8, val: u8) -> Result<(), esp_hal::i2c::master::Error> {
         let buf = [((reg & 0x3F) | WRITE_MODE), val];
         self.i2c.write(I2C_ADDR, &buf)
@@ -81,11 +113,26 @@ impl<'a, 'd> St25r3916<'a, 'd> {
     }
 
     fn fifo_load(&mut self, data: &[u8]) -> Result<(), esp_hal::i2c::master::Error> {
-        let mut buf = [0u8; 65];
-        let n = data.len().min(64);
+        let mut buf = [0u8; 193];
+        let n = data.len().min(192);
         buf[0] = FIFO_LOAD;
         buf[1..=n].copy_from_slice(&data[..n]);
         self.i2c.write(I2C_ADDR, &buf[..=n])
+    }
+
+    fn write_pt_mem_a(&mut self, ptm: &[u8; 15]) -> Result<(), esp_hal::i2c::master::Error> {
+        let mut buf = [0u8; 16];
+        buf[0] = PT_A_CONFIG_LOAD;
+        buf[1..16].copy_from_slice(ptm);
+        self.i2c.write(I2C_ADDR, &buf)
+    }
+
+    pub fn read_pt_mem_a(&mut self, out: &mut [u8; 15]) -> Result<(), esp_hal::i2c::master::Error> {
+        // ST25R3916 PT_MEM_READ returns 1 prepended dummy byte before PT_MEM[0..15]
+        let mut raw = [0u8; 16];
+        self.i2c.write_read(I2C_ADDR, &[PT_MEM_READ], &mut raw)?;
+        out.copy_from_slice(&raw[1..16]);
+        Ok(())
     }
 
     fn fifo_read(&mut self, out: &mut [u8]) -> Result<(), esp_hal::i2c::master::Error> {
@@ -100,6 +147,7 @@ impl<'a, 'd> St25r3916<'a, 'd> {
         let _ = self.read_reg(REG_IRQ_MAIN);
         let _ = self.read_reg(REG_IRQ_TIMER_NFC);
         let _ = self.read_reg(REG_IRQ_ERROR_WUP);
+        let _ = self.read_reg(REG_IRQ_TARGET);
     }
 
     fn set_tx_bytes(&mut self, n_bytes: u16, n_bits: u8) {
@@ -329,27 +377,30 @@ impl<'a, 'd> St25r3916<'a, 'd> {
             io_conf1, io_conf2, op_ctrl, mode_orig, reg_res
         );
 
-        let test_pattern: u8 = 0x18;
-        if self.write_reg(REG_MODE, test_pattern).is_err() {
-            let _ = writeln!(out, "[RUST_NFC] [FAIL] Write to MODE (0x03) failed\r");
+        // Match ST's official RFAL selftest: write/readback on BIT_RATE (0x04) with 0x33
+        // (unlike MODE 0x03, BIT_RATE is reliably writable even immediately after POR/Power-Down).
+        let br_pat: u8 = 0x33;
+        if self.write_reg(REG_BIT_RATE, br_pat).is_err() {
+            let _ = writeln!(out, "[RUST_NFC] [FAIL] Write to BIT_RATE (0x04) failed\r");
             return false;
         }
-        let mode_rb = self.read_reg(REG_MODE).unwrap_or(0);
-        let _ = self.send_cmd(CMD_SET_DEFAULT);
+        self.delay.delay_micros(200);
+        let br_rb = self.read_reg(REG_BIT_RATE).unwrap_or(0xFF);
+        let _ = self.write_reg(REG_BIT_RATE, 0x00);
 
-        if mode_rb != test_pattern {
+        if br_rb != br_pat {
             let _ = writeln!(
                 out,
-                "[RUST_NFC] [FAIL] Register write/readback mismatch on MODE (0x03): wrote 0x{:02X}, read 0x{:02X}\r",
-                test_pattern, mode_rb
+                "[RUST_NFC] [FAIL] Register write/readback mismatch on BIT_RATE (0x04): wrote 0x{:02X}, read 0x{:02X}\r",
+                br_pat, br_rb
             );
             return false;
         }
 
         let _ = writeln!(
             out,
-            "[RUST_NFC] [OK] Register write/readback test passed (MODE 0x03: 0x{:02X} -> 0x{:02X} -> restored 0x{:02X})\r",
-            mode_orig, mode_rb, mode_orig
+            "[RUST_NFC] [OK] Register write/readback test passed (BIT_RATE 0x04: 0x00 -> 0x{:02X} -> restored 0x00)\r",
+            br_rb
         );
         let _ = writeln!(
             out,
@@ -428,5 +479,197 @@ impl<'a, 'd> St25r3916<'a, 'd> {
                 let _ = writeln!(out, "Failed to read AD_RESULT (0x25)\r");
             }
         }
+    }
+
+    /* ----------------------------------------------------------------------
+     * Passive ISO14443A Card Emulation (Type 2 Tag / NTAG213)
+     * ---------------------------------------------------------------------- */
+
+    /// Configure ST25R3916 into passive NFC-A 106 kbps target mode using
+    /// hardware Passive Target Memory A (`0xA0`) for automatic anticollision.
+    pub fn start_card_emulation(&mut self, tag: &EmulatedTag) -> Result<(), esp_hal::i2c::master::Error> {
+        self.send_cmd(CMD_SET_DEFAULT)?;
+        self.delay.delay_millis(2);
+        // Wake oscillator before loading PT memory & mode registers
+        self.write_reg(REG_OP_CONTROL, 0x80)?;
+        self.delay.delay_millis(3);
+        self.send_cmd(CMD_STOP)?;
+        self.send_cmd(CMD_CLEAR_FIFO)?;
+
+        // Configure UID length in REG_AUX (0x0A): bits [5:4] = 00 (4B) or 01 (7B)
+        let aux_nfc_id = if tag.uid_len == 7 { 0x10 } else { 0x00 };
+        self.write_reg(REG_AUX, aux_nfc_id)?;
+
+        // Load 15-byte Passive Target Memory A (NFCID1, SENS_RES/ATQA, SEL_RES/SAK)
+        let ptm = tag.build_pt_mem_a();
+        self.write_pt_mem_a(&ptm)?;
+
+        // Enable 106 kbps NFC-A automatic anticollision (d_106_ac_a = 0),
+        // disable NFC-F (d_212_424_1r = 1) and Active P2P (d_ac_ap2p = 1).
+        self.write_reg(REG_PASSIVE_TARGET, 0x0C)?;
+
+        // Target mode (bit 7) + NFC-A passive target (om = 0001 -> 0x08) = 0x88
+        self.write_reg(REG_MODE, 0x88)?;
+        self.write_reg(REG_BIT_RATE, 0x00)?; // 106 kbps TX/RX
+        self.write_reg(REG_ISO14443A_NFC, 0x00)?; // Standard framing + parity
+
+        // Enable oscillator + receiver + automatic external field detector (TX OFF!)
+        self.write_reg(REG_OP_CONTROL, 0xC3)?;
+        self.delay.delay_millis(2);
+
+        self.clear_irqs();
+        // Arm passive target state machine in SENSE / IDLE state and unmask RX
+        self.send_cmd(CMD_GOTO_SENSE)?;
+        self.send_cmd(CMD_UNMASK_RECEIVE_DATA)?;
+        Ok(())
+    }
+
+    /// Exit passive card emulation and return chip to idle default state.
+    pub fn stop_card_emulation(&mut self) {
+        let _ = self.send_cmd(CMD_STOP);
+        let _ = self.send_cmd(CMD_CLEAR_FIFO);
+        let _ = self.send_cmd(CMD_SET_DEFAULT);
+        let _ = self.write_reg(REG_OP_CONTROL, 0x00);
+    }
+
+    /// Fast, non-blocking service tick for passive Type 2 card emulation.
+    /// Follows ST RFAL `RFAL_LM_STATE_ACTIVE_A` transitions:
+    ///   - Burst-reads all 4 IRQ registers (`0x1A..0x1D`) in a single I2C transfer.
+    ///   - On `WU_A` / `WU_A_X` (selected): disables auto-anticollision (`d_106_ac_a = 1`)
+    ///     so subsequent Type 2 frames (`READ`, `GET_VERSION`, `WRITE`, `HLTA`) land in FIFO.
+    ///   - On `RXE`: reads FIFO, immediately transmits response, waits for `TXE`, and unmasks RX.
+    ///   - On `EOF` (field off): re-enables auto-anticollision (`d_106_ac_a = 0`) & `CMD_GOTO_SENSE`.
+    pub fn poll_card_emulation(
+        &mut self,
+        tag: &mut EmulatedTag,
+        in_active: &mut bool,
+    ) -> EmuTickResult {
+        let mut res = EmuTickResult::default();
+
+        // Single 4-byte burst read for IRQ_MAIN (0x1A), IRQ_TIMER_NFC (0x1B),
+        // IRQ_ERROR_WUP (0x1C), IRQ_TARGET (0x1D).
+        let mut irqs = [0u8; 4];
+        if self.read_regs(REG_IRQ_MAIN, &mut irqs).is_err() {
+            return res;
+        }
+        let irq_main = irqs[0];
+        let irq_tnfc = irqs[1];
+        let irq_err = irqs[2];
+        let irq_tgt = irqs[3];
+
+        // External field status
+        let aux_disp = self.read_reg(REG_AUX_DISPLAY).unwrap_or(0);
+        res.ext_field_on = (aux_disp & 0x40) != 0; // efd_o
+
+        // External field turned off (EOF = 0x08 in IRQ_TIMER_NFC) -> re-arm anticollision
+        if (irq_tnfc & 0x08) != 0 {
+            *in_active = false;
+            res.field_off_event = true;
+            let _ = self.write_reg(REG_PASSIVE_TARGET, 0x0C); // d_106_ac_a = 0 (enable auto A)
+            let _ = self.send_cmd(CMD_CLEAR_FIFO);
+            let _ = self.send_cmd(CMD_GOTO_SENSE);
+            let _ = self.send_cmd(CMD_UNMASK_RECEIVE_DATA);
+            return res;
+        }
+
+        // Hardware completed anticollision & SELECT (WU_A = 0x01 or WU_A_X = 0x02)
+        if (irq_tgt & 0x03) != 0 {
+            *in_active = true;
+            res.selected = true;
+            // Disable automatic anticollision while in ACTIVE_A (matches RFAL line 3541)
+            let _ = self.write_reg(REG_PASSIVE_TARGET, 0x0D); // d_106_ac_a = 1
+            let _ = self.send_cmd(CMD_UNMASK_RECEIVE_DATA);
+        }
+
+        // TX completed (TXE = 0x08 in IRQ_MAIN) -> unmask receiver for next command
+        // without clearing any concurrent RXE in the same burst read!
+        if (irq_main & 0x08) != 0 {
+            let _ = self.send_cmd(CMD_UNMASK_RECEIVE_DATA);
+        }
+
+        // Check for received reader command in FIFO (RXE = 0x10 in IRQ_MAIN)
+        let rxe = (irq_main & 0x10) != 0;
+        if rxe {
+            res.rxe_event = true;
+            res.irq_err = irq_err;
+            // Match ST RFAL line 3081: reject only CRC (0x80), PAR (0x40), ERR1 (0x10);
+            // DO NOT reject ERR2 (0x20, soft framing jitter) on valid CRC-passing frames!
+            let fatal_rx_err = (irq_err & 0xD0) != 0;
+            let mut fstat = [0u8; 2];
+            let _ = self.read_regs(REG_FIFO_STATUS1, &mut fstat);
+            let fifo_len = (fstat[0] as usize) | (((fstat[1] as usize) & 0xC0) << 2);
+            res.fifo_len = fifo_len.min(255) as u8;
+
+            if !*in_active {
+                let pta = self.read_reg(REG_PASSIVE_TARGET_STATUS).unwrap_or(0) & 0x0F;
+                if pta == 5 || pta == 13 {
+                    *in_active = true;
+                }
+            }
+
+            if !fatal_rx_err && *in_active && fifo_len >= 3 {
+                let mut rx_buf = [0u8; 32];
+                let to_read = fifo_len.min(rx_buf.len());
+                if self.fifo_read(&mut rx_buf[..to_read]).is_ok() {
+                    // Strip trailing 2-byte ISO14443A CRC from payload length
+                    let payload_len = to_read.saturating_sub(2);
+                    let cmd_slice = &rx_buf[..payload_len];
+                    res.rx0 = cmd_slice.first().copied().unwrap_or(0);
+                    res.rx1 = cmd_slice.get(1).copied().unwrap_or(0);
+
+                    let mut tx_buf = [0u8; 192];
+                    match tag.handle_command(cmd_slice, &mut tx_buf) {
+                        EmuReply::BytesWithCrc(n) => {
+                            let _ = self.send_cmd(CMD_CLEAR_FIFO);
+                            self.set_tx_bytes(n as u16, 0);
+                            if self.fifo_load(&tx_buf[..n]).is_ok() {
+                                let _ = self.send_cmd(CMD_TRANSMIT_WITH_CRC);
+                            }
+                            res.cmd_handled = true;
+                        }
+                        EmuReply::Nibble(nib) => {
+                            let _ = self.send_cmd(CMD_CLEAR_FIFO);
+                            self.set_tx_bytes(0, 4);
+                            if self.fifo_load(&[nib & 0x0F]).is_ok() {
+                                let _ = self.send_cmd(CMD_TRANSMIT_WITHOUT_CRC);
+                            }
+                            // Per Type 2 Tag spec, after NAK (0x00) tag returns to IDLE/HALT
+                            if (nib & 0x0F) == 0x00 {
+                                *in_active = false;
+                                let _ = self.write_reg(REG_PASSIVE_TARGET, 0x0C);
+                                let _ = self.send_cmd(CMD_GOTO_SENSE);
+                            }
+                            res.cmd_handled = true;
+                        }
+                        EmuReply::GoSleep => {
+                            *in_active = false;
+                            let _ = self.write_reg(REG_PASSIVE_TARGET, 0x0C); // re-enable auto A for WUPA
+                            let _ = self.send_cmd(CMD_CLEAR_FIFO);
+                            let _ = self.send_cmd(CMD_GOTO_SLEEP);
+                            let _ = self.send_cmd(CMD_UNMASK_RECEIVE_DATA);
+                            res.cmd_handled = true;
+                        }
+                        EmuReply::None => {
+                            let _ = self.send_cmd(CMD_CLEAR_FIFO);
+                            let _ = self.send_cmd(CMD_UNMASK_RECEIVE_DATA);
+                        }
+                    }
+                }
+            } else {
+                // Bad frame or stray FIFO bytes -> peek first 2 bytes for diagnostics, then clear & unmask
+                if fifo_len > 0 {
+                    let mut peek = [0u8; 4];
+                    let n = fifo_len.min(peek.len());
+                    if self.fifo_read(&mut peek[..n]).is_ok() {
+                        res.rx0 = peek[0];
+                        res.rx1 = if n > 1 { peek[1] } else { 0 };
+                    }
+                }
+                let _ = self.send_cmd(CMD_CLEAR_FIFO);
+                let _ = self.send_cmd(CMD_UNMASK_RECEIVE_DATA);
+            }
+        }
+
+        res
     }
 }
