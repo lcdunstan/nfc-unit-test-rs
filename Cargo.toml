@@ -1,0 +1,21 @@
+[package]
+name = "nfc-unit-test-rs"
+version = "0.1.0"
+edition = "2024"
+description = "Bare-metal Rust (no_std, esp-hal) firmware for M5Stack NanoC6 + M5Stack NFC Universal Unit (ST25R3916)"
+
+[dependencies]
+esp-hal = { version = "=1.0.0", features = ["esp32c6", "unstable"] }
+nb = "1.1"
+
+[profile.dev]
+opt-level = "s"
+
+[profile.release]
+codegen-units = 1
+debug = 2
+debug-assertions = false
+incremental = false
+lto = "fat"
+opt-level = "s"
+overflow-checks = false
